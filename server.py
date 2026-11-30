@@ -36,6 +36,7 @@ class Schedule:
             raise ValueError("Set valid latitude and longitude in config.json")
         self.observer = Observer(latitude, longitude)
         self.zone = ZoneInfo(config["timezone"])
+        self.hours = 8
 
     def current(self, now):
         day = now.astimezone(self.zone).date()
@@ -43,14 +44,19 @@ class Schedule:
         for offset in range(-2, 3):
             date = day + timedelta(days=offset)
             for name, calculate in (("sunrise", sunrise), ("sunset", sunset)):
+                if name == "sunrise" and self.hours != "sunrise":
+                    continue
                 try:
                     time = calculate(self.observer, date, self.zone)
                 except ValueError:
                     continue
-                events.append((time.astimezone(timezone.utc), name))
+                time = time.astimezone(timezone.utc)
+                events.append((time, name))
+                if name == "sunset" and self.hours != "sunrise":
+                    events.append((time + timedelta(hours=self.hours), "shutoff"))
         previous = max((event for event in events if event[0] <= now), default=None)
         upcoming = min((event for event in events if event[0] > now), default=None)
-        night = previous and previous[1] == "sunset" and upcoming and upcoming[1] == "sunrise"
+        night = previous and previous[1] == "sunset" and upcoming and upcoming[1] in ("sunrise", "shutoff")
         return (
             previous[0].isoformat() if night else None,
             upcoming[1] if upcoming else None,
@@ -312,6 +318,8 @@ class Controller:
             LOG.info("Lighting schedule entered %s", phase)
             self.last_phase = phase
         state = self.schedule_state(night, now)
+        if night is None and self.overrides.get("night") is not None:
+            self.save(state)
         deadline = self.rotation_deadline(night, state)
         if rotate_now and deadline is None:
             raise web.HTTPConflict(text="Enable rotation at night to pick lights now.")
@@ -373,7 +381,8 @@ class Controller:
         errors = {name: strip.error for name, strip in self.strips.items() if strip.error}
         return {
             "night": bool(night), "timezone": self.schedule.zone.key, "next_event": event,
-            "next_time": time, "error": " · ".join(f"{name}: {error}" for name, error in errors.items()),
+            "next_time": time, "schedule_hours": self.schedule.hours,
+            "error": " · ".join(f"{name}: {error}" for name, error in errors.items()),
             "rotation": {
                 "enabled": state["rotation_enabled"],
                 "next_at": deadline,
@@ -424,6 +433,22 @@ class Controller:
             await self.reconcile()
             return web.json_response(self.status(), status=202 if strip.error else 200)
 
+    async def set_schedule(self, request):
+        body = await json_object(request)
+        hours = body.get("hours")
+        if hours != "sunrise" and (type(hours) is not int or hours not in (2, 4, 6, 8)):
+            raise web.HTTPBadRequest(text="Choose 2, 4, 6, or 8 hours or sunrise.")
+        async with self.lock:
+            if hours != self.schedule.hours:
+                now = utc_now()
+                night, _, _ = self.schedule.current(now)
+                if night is None and self.overrides.get("night") is not None:
+                    self.save(self.schedule_state(night, now))
+                self.schedule.hours = hours
+                LOG.info("Sunset schedule set to %s", "sunrise" if hours == "sunrise" else f"{hours} hours")
+                await self.reconcile()
+            return web.json_response(self.status())
+
     async def set_rotation(self, request):
         enabled = await boolean_field(request, "enabled")
         if enabled and not self.lights:
@@ -451,18 +476,25 @@ class Controller:
                 try:
                     await self.reconcile()
                 except OSError:
-                    LOG.exception("Could not save rotation state")
+                    LOG.exception("Could not save lighting state")
             await asyncio.sleep(5)
 
 
-async def boolean_field(request, field):
+async def json_object(request):
     if request.content_type != "application/json":
         raise web.HTTPUnsupportedMediaType()
     try:
         body = await request.json()
     except ValueError:
         raise web.HTTPBadRequest(text="Expected a JSON object.")
-    if not isinstance(body, dict) or type(body.get(field)) is not bool:
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="Expected a JSON object.")
+    return body
+
+
+async def boolean_field(request, field):
+    body = await json_object(request)
+    if type(body.get(field)) is not bool:
         raise web.HTTPBadRequest(text=f"Expected a boolean {field} field.")
     return body[field]
 
@@ -514,6 +546,7 @@ def make_app(controller, bonjour_host=None):
     app.cleanup_ctx.append(worker)
     app.router.add_get("/", index)
     app.router.add_get("/api/status", status)
+    app.router.add_post("/api/schedule", controller.set_schedule)
     app.router.add_post("/api/lights/{port}", controller.toggle)
     app.router.add_post("/api/rotation", controller.set_rotation)
     app.router.add_post("/api/rotation/pick", controller.pick_rotation)

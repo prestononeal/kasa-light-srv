@@ -12,6 +12,8 @@
   h2 { margin: .5rem 0; font-size: 1.3rem; overflow-wrap: anywhere; }
   p { color: #c1d1c6; }
   #schedule { color: #f6d592; }
+  #schedule-panel { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: .75rem; }
+  #schedule-hours { min-height: 2.8rem; padding: 0 .65rem; border: 1px solid #adc5b4; border-radius: .6rem; background: #243f33; color: inherit; font: inherit; }
   #message:empty { display: none; }
   #message { color: #ffcfbc; padding: .85rem 1rem; background: #3a2824; border-radius: .65rem; }
   #rotation-panel { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem 1.25rem; }
@@ -33,6 +35,16 @@
 <main>
   <h1>Christmas Lights</h1>
   <p id="schedule">Loading the light schedule…</p>
+  <div id="schedule-panel">
+    <label for="schedule-hours">Stay on after sunset</label>
+    <select id="schedule-hours" disabled>
+      <option value="2">2 hours</option>
+      <option value="4">4 hours</option>
+      <option value="6">6 hours</option>
+      <option value="8" selected>8 hours</option>
+      <option value="sunrise">Til sunrise</option>
+    </select>
+  </div>
   <div id="rotation-panel">
     <label><input type="checkbox" id="rotation" disabled> Enable rotation</label>
     <button type="button" id="pick-rotation" disabled>Pick now</button>
@@ -43,6 +55,7 @@
 </main>
 <script>
 const schedule = document.querySelector('#schedule');
+const scheduleHours = document.querySelector('#schedule-hours');
 const message = document.querySelector('#message');
 const outlets = document.querySelector('#outlets');
 const rotation = document.querySelector('#rotation');
@@ -72,6 +85,8 @@ function renderCountdown() {
 }
 
 function render(data) {
+  scheduleHours.value = data.schedule_hours;
+  scheduleHours.disabled = pending;
   rotationInfo = data.rotation;
   countdownEnds = rotationInfo.next_at === null ? null
     : performance.now() + (rotationInfo.next_at - rotationInfo.server_now) * 1000;
@@ -82,7 +97,7 @@ function render(data) {
   const next = data.next_time && new Intl.DateTimeFormat(undefined, {
     timeZone: data.timezone, weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'
   }).format(new Date(data.next_time));
-  const phase = data.night ? 'Night schedule' : 'Daytime · manual lights turn off after 5 minutes';
+  const phase = data.night ? 'Night schedule' : 'Schedule off · manual lights turn off after 5 minutes';
   schedule.textContent = next ? `${phase} · Next ${data.next_event} ${next}` : phase;
   message.textContent = commandError || data.error || '';
   for (const light of data.lights) {
@@ -124,6 +139,7 @@ async function refresh() {
     if (!pending && id === refreshId) render(data);
   } catch {
     if (pending || id !== refreshId) return;
+    scheduleHours.disabled = true;
     rotation.disabled = true;
     pickRotation.disabled = true;
     message.textContent = 'Dashboard unavailable. Reconnecting…';
@@ -137,6 +153,7 @@ async function update(url, body) {
   if (pending) return;
   pending = true;
   refreshId++;
+  scheduleHours.disabled = true;
   rotation.disabled = true;
   pickRotation.disabled = true;
   commandError = '';
@@ -156,6 +173,9 @@ async function update(url, body) {
   }
 }
 
+scheduleHours.addEventListener('change', () => update('/api/schedule', {
+  hours: scheduleHours.value === 'sunrise' ? 'sunrise' : Number(scheduleHours.value)
+}));
 rotation.addEventListener('change', () => update('/api/rotation', {enabled: rotation.checked}));
 pickRotation.addEventListener('click', () => update('/api/rotation/pick', {}));
 refresh();

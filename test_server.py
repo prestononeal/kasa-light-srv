@@ -75,11 +75,58 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         dusk = sunset(schedule.observer, date, schedule.zone)
         dawn = sunrise(schedule.observer, date + timedelta(days=1), schedule.zone)
         self.assertIsNone(schedule.current(dusk - timedelta(seconds=1))[0])
+        self.assertEqual(schedule.hours, 8)
+        for hours in (8, 2, 4, 6):
+            with self.subTest(hours=hours):
+                schedule.hours = hours
+                cutoff = dusk.astimezone(timezone.utc) + timedelta(hours=hours)
+                night = dusk.astimezone(timezone.utc).isoformat()
+                self.assertEqual(schedule.current(dusk), (
+                    night, "shutoff", cutoff.astimezone(schedule.zone).isoformat(),
+                ))
+                self.assertEqual(schedule.current(cutoff - timedelta(seconds=1))[0], night)
+                self.assertEqual(schedule.current(cutoff)[:2], (None, "sunset"))
+        schedule.hours = "sunrise"
         night, event, time = schedule.current(dusk)
         self.assertEqual(night, dusk.astimezone(timezone.utc).isoformat())
         self.assertEqual((event, time), ("sunrise", dawn.isoformat()))
         self.assertEqual(schedule.current(dawn - timedelta(seconds=1))[0], night)
         self.assertIsNone(schedule.current(dawn)[0])
+
+    async def test_schedule_change_applies_immediately_and_resets_on_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            path.write_text(json.dumps({"rotation_enabled": False}))
+            controller = Controller(CONFIG, path)
+            strip = Strip()
+            date = datetime(2026, 11, 25).date()
+            dusk = sunset(controller.schedule.observer, date, controller.schedule.zone)
+            with (
+                patch("server.utc_now", return_value=dusk + timedelta(hours=3)),
+                patch("server.Discover.discover_single", return_value=strip),
+            ):
+                async with TestClient(TestServer(make_app(controller))) as client:
+                    response = await client.get("/api/status")
+                    self.assertEqual((await response.json())["schedule_hours"], 8)
+                    self.assertTrue(strip.children[0].is_on)
+
+                    response = await client.post("/api/schedule", json={"hours": 2})
+                    self.assertEqual(response.status, 200)
+                    state = await response.json()
+                    self.assertEqual(state["schedule_hours"], 2)
+                    self.assertFalse(state["night"])
+                    self.assertFalse(state["rotation"]["enabled"])
+                    self.assertFalse(strip.children[0].is_on)
+
+                    response = await client.post("/api/schedule", json={"hours": 2.0})
+                    self.assertEqual(response.status, 400)
+                    self.assertEqual(controller.schedule.hours, 2)
+
+                    response = await client.post("/api/schedule", json={"hours": "sunrise"})
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual((await response.json())["next_event"], "sunrise")
+                    self.assertTrue(strip.children[0].is_on)
+                    self.assertEqual(Controller(CONFIG, path).schedule.hours, 8)
 
     async def test_manual_controls_restart_and_sunrise(self):
         with tempfile.TemporaryDirectory() as directory:
