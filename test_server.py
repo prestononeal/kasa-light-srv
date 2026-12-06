@@ -8,7 +8,7 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 from astral.sun import sunrise, sunset
 
-from server import Controller, Schedule, make_app
+from server import MAX_DISTRIBUTION_POINTS, Controller, Schedule, make_app
 
 CONFIG = {
     "strip_host": "127.0.0.1",
@@ -391,6 +391,92 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIs(controller.strips["upstairs"].device, moved)
                         self.assertTrue(moved.children[0].is_on)
                         self.assertFalse(moved.children[1].is_on)
+
+    async def test_pick_distribution_tracks_in_memory_and_downsamples(self):
+        config = {
+            **{key: CONFIG[key] for key in ("latitude", "longitude", "timezone")},
+            "strips": {"front": "127.0.0.1"},
+            "lights": {
+                "star": {"name": "Star", "strip": "front", "port": 1, "on_start": True},
+                "snowflakes": {"name": "Snowflakes", "strip": "front", "port": 2, "on_start": False},
+                "trees": {"name": "Trees", "strip": "front", "port": 3, "on_start": False},
+            },
+        }
+        sunset_at = datetime(2026, 11, 26, 0, 0, tzinfo=timezone.utc)
+        night = (sunset_at.isoformat(), "sunrise", None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            controller = Controller(config, path)
+            front = Strip()
+            controller.strips["front"].device = front
+            with (
+                patch.object(controller.schedule, "current", return_value=night),
+                patch("server.utc_now", return_value=sunset_at) as clock,
+                patch("server.random.sample", side_effect=lambda choices, count: choices[:count]),
+            ):
+                await controller.reconcile()
+                self.assertEqual(controller.status()["distribution"], {
+                    "rounds": 0,
+                    "counts": {"star": 0, "snowflakes": 0, "trees": 0},
+                    "history": [],
+                })
+
+                async with TestClient(TestServer(make_app(controller))) as client:
+                    # Manual toggles should not affect rotation pick distribution.
+                    response = await client.post("/api/lights/trees", json={"on": True})
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual((await response.json())["distribution"]["rounds"], 0)
+
+                    # Automatic rotation pick after countdown expires.
+                    clock.return_value = sunset_at + timedelta(minutes=5)
+                    async with controller.lock:
+                        await controller.reconcile()
+                    dist = controller.status()["distribution"]
+                    self.assertEqual(dist["rounds"], 1)
+                    self.assertEqual(dist["counts"], {"star": 1, "snowflakes": 1, "trees": 0})
+                    self.assertEqual(dist["history"], [
+                        {"round": 1, "counts": {"star": 1, "snowflakes": 1, "trees": 0}},
+                    ])
+
+                    # Manual "Pick now" records the next pick in the timeline.
+                    clock.return_value = sunset_at + timedelta(seconds=310)
+                    response = await client.post("/api/rotation/pick")
+                    self.assertEqual(response.status, 200)
+                    dist = (await response.json())["distribution"]
+                    self.assertEqual(dist["rounds"], 2)
+                    self.assertEqual(dist["counts"], {"star": 2, "snowflakes": 1, "trees": 1})
+                    self.assertEqual(dist["history"], [
+                        {"round": 1, "counts": {"star": 1, "snowflakes": 1, "trees": 0}},
+                        {"round": 2, "counts": {"star": 2, "snowflakes": 1, "trees": 1}},
+                    ])
+
+                    # Distribution is not persisted across server restarts.
+                    saved = json.loads(path.read_text())
+                    self.assertNotIn("distribution", saved)
+                    self.assertNotIn("pick_counts", saved)
+                    restarted = Controller(config, path)
+                    self.assertEqual(restarted.status()["distribution"], {
+                        "rounds": 0,
+                        "counts": {"star": 0, "snowflakes": 0, "trees": 0},
+                        "history": [],
+                    })
+
+            # History downsampling keeps exact counts and bounds payload size.
+            for index in range(MAX_DISTRIBUTION_POINTS + 30):
+                picked = ("star", "snowflakes") if index % 2 == 0 else ("trees", "star")
+                controller.record_pick(picked)
+            dist = controller.distribution()
+            total_rounds = 2 + MAX_DISTRIBUTION_POINTS + 30
+            self.assertEqual(dist["rounds"], total_rounds)
+            self.assertEqual(len(dist["history"]), MAX_DISTRIBUTION_POINTS)
+            self.assertEqual(dist["history"][0]["round"], 1)
+            self.assertEqual(dist["history"][-1]["round"], total_rounds)
+            self.assertEqual(dist["history"][-1]["counts"], dist["counts"])
+            rounds_list = [entry["round"] for entry in dist["history"]]
+            self.assertEqual(rounds_list, sorted(set(rounds_list)))
+
+            empty = Controller({**config, "lights": {}}, Path(directory) / "empty.json")
+            self.assertEqual(empty.distribution(), {"rounds": 0, "counts": {}, "history": []})
 
 
 if __name__ == "__main__":

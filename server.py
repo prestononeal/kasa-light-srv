@@ -19,6 +19,7 @@ from kasa import AuthenticationError, Discover
 from kasa.iot import IotPlug, IotStrip
 
 LIGHT_TIMER_SECONDS = 300
+MAX_DISTRIBUTION_POINTS = 120
 OUTLETS = tuple(str(port) for port in range(1, 7))
 LOG = logging.getLogger(__name__)
 
@@ -262,6 +263,31 @@ class Controller:
         self.overrides = json.loads(state_path.read_text()) if state_path.exists() else {}
         self.lock = asyncio.Lock()
         self.last_phase = None
+        self.pick_counts = {light_id: 0 for light_id in self.lights}
+        self.pick_snapshots = []
+
+    def record_pick(self, selected):
+        if not selected:
+            return
+        for light_id in selected:
+            self.pick_counts[light_id] += 1
+        self.pick_snapshots.append(tuple(self.pick_counts.values()))
+
+    def distribution(self):
+        rounds = len(self.pick_snapshots)
+        if rounds <= MAX_DISTRIBUTION_POINTS:
+            indices = range(rounds)
+        else:
+            step = (rounds - 1) / (MAX_DISTRIBUTION_POINTS - 1)
+            indices = (round(i * step) for i in range(MAX_DISTRIBUTION_POINTS))
+        return {
+            "rounds": rounds,
+            "counts": dict(self.pick_counts),
+            "history": [
+                {"round": index + 1, "counts": dict(zip(self.lights, self.pick_snapshots[index]))}
+                for index in indices
+            ],
+        }
 
     def save(self, state):
         temporary = self.state_path.with_suffix(".json.tmp")
@@ -336,6 +362,7 @@ class Controller:
                 "selected": selected, "rotation_at": now.timestamp() + LIGHT_TIMER_SECONDS,
             }
             self.save(state)
+            self.record_pick(selected)
             for light_id in selected:
                 light = self.lights[light_id]
                 LOG.info("Rotation selected %r (%s, outlet %s)", light["name"], light["strip"], light["port"])
@@ -398,6 +425,7 @@ class Controller:
                 {**light, "on": self.strips[light["strip"]].actual.get(light["port"])}
                 for light in self.lights.values()
             ],
+            "distribution": self.distribution(),
         }
 
     async def toggle(self, request):
