@@ -35,17 +35,17 @@ unset KASA_USERNAME KASA_PASSWORD
 
 Enter the email and password for the TP-Link account linked to the strip. The password prompt hides what you type. The command passes the credentials to the server process, so `config.json` only needs the strip address, location, and outlet settings. If your strip works without authentication, run `.venv/bin/python server.py` directly from the repository directory.
 
-Wait for `Running on http://0.0.0.0:8080` in Terminal. Leave that window open while the server runs. Press `Ctrl+C` to stop it.
+Wait for `Tailscale Serve active at https://<node>.<tailnet>.ts.net:8443 -> http://127.0.0.1:8080` and `Running on http://127.0.0.1:8080` in Terminal. Leave that window open while the server runs. Press `Ctrl+C` to stop both the server and `tailscale serve`.
 
-Open `http://localhost:8080` on the server. On other devices on the same Wi-Fi, use the server’s Bonjour name on macOS (for example, `http://prestons-mac-mini.local:8080/`) or open `http://<server-LAN-IP>:8080` using the server's IPv4 address, separate from the strip's address. On a Mac, look under System Settings → Wi-Fi → Details → TCP/IP. Allow incoming connections if the host firewall prompts. Anyone who can reach the dashboard can use it, so keep it on your trusted local network and leave router port forwarding disabled.
+The HTTP server binds only to `127.0.0.1`, so port `8080` is not exposed on your LAN. Open `http://localhost:8080` on the host, or open the logged Tailscale HTTPS URL (for example, `https://<node>.<tailnet>.ts.net:8443`) from any device on your tailnet. Tailscale must be running with MagicDNS and HTTPS enabled on your tailnet; on macOS, the server finds `tailscale` on `PATH` or inside `/Applications/Tailscale.app`.
 
-Use `--config /path/to/config.json` to select another config file or `--port 8081` to change the listening port. Restart the server after editing the config.
+Use `--config /path/to/config.json` to select another config file, `--port 8081` to change the local loopback port, `--tailscale-port 8444` to change the Tailscale HTTPS port (default `8443`), or `--no-tailscale` to listen on `127.0.0.1` only without starting `tailscale serve`. Restart the server after editing the config.
 
 The server writes timestamped logs to Terminal. It logs schedule transitions, rotation picks and setting changes, manual requests, and confirmed outlet changes, including changes it detects from the Kasa app or the physical strip buttons.
 
 ## Watch mode for development
 
-Run `./start.sh --watch` from the repository directory. The server restarts when `server.py`, `index.html`, or the selected config file changes. The launcher reads Keychain once for the session. Press `Ctrl+C` to stop both the watcher and server.
+Run `./start.sh --watch` from the repository directory. The server restarts when `server.py`, `index.html`, or the selected config file changes while keeping `tailscale serve` active across reloads. The launcher reads Keychain once for the session. Press `Ctrl+C` to stop the watcher, server, and `tailscale serve`.
 
 ## Schedule
 
