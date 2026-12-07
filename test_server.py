@@ -97,6 +97,54 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(local_only_host=host):
                         async with client.get("/", headers={"Host": host}) as response:
                             self.assertEqual(response.status, expected)
+                            self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
+                            self.assertEqual(response.headers.get("Referrer-Policy"), "no-referrer")
+                            self.assertEqual(response.headers.get("X-Frame-Options"), "DENY")
+
+    async def test_post_origin_and_fetch_site_protection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controller = Controller(CONFIG, Path(directory) / "state.json")
+            strip = Strip()
+            controller.strips["main"].device = strip
+            app = make_app(controller, "lights-host.tail1234.ts.net", 8443)
+            async with TestClient(TestServer(app)) as client:
+                for label, headers, expected in (
+                    ("allowed tailscale origin", {
+                        "Host": "lights-host.tail1234.ts.net:8443",
+                        "Origin": "https://lights-host.tail1234.ts.net:8443",
+                        "Sec-Fetch-Site": "same-origin",
+                    }, 200),
+                    ("allowed localhost origin", {
+                        "Host": "localhost:8080",
+                        "Origin": "http://localhost:8080",
+                    }, 200),
+                    ("cross-origin rejected", {
+                        "Host": "lights-host.tail1234.ts.net:8443",
+                        "Origin": "https://evil.example",
+                    }, 403),
+                    ("same tailscale host different port rejected", {
+                        "Host": "lights-host.tail1234.ts.net:8443",
+                        "Origin": "https://lights-host.tail1234.ts.net",
+                    }, 403),
+                    ("same localhost different port rejected", {
+                        "Host": "localhost:8080",
+                        "Origin": "http://localhost:8787",
+                    }, 403),
+                    ("null origin rejected", {
+                        "Host": "localhost:8080",
+                        "Origin": "null",
+                    }, 403),
+                    ("cross-site Sec-Fetch-Site rejected", {
+                        "Host": "localhost:8080",
+                        "Sec-Fetch-Site": "cross-site",
+                    }, 403),
+                ):
+                    with self.subTest(case=label):
+                        async with client.post(
+                            "/api/schedule", json={"hours": 8}, headers=headers
+                        ) as response:
+                            self.assertEqual(response.status, expected)
+                            self.assertEqual(response.headers.get("X-Frame-Options"), "DENY")
 
     def test_tailscale_helpers(self):
         self.assertEqual(tailscale_url("node.tail123.ts.net", 443), "https://node.tail123.ts.net")

@@ -13,6 +13,7 @@ import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from aiohttp import web
@@ -28,6 +29,11 @@ LOCAL_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 DEFAULT_TAILSCALE_PORT = 8443
 MACOS_TAILSCALE_CLI = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+}
 LOG = logging.getLogger(__name__)
 
 
@@ -704,6 +710,19 @@ class TailscaleServe:
         self.stop()
 
 
+def parse_host_port(raw_host: str, default_port: int | None = None) -> tuple[str, int | None]:
+    value = raw_host.strip().lower()
+    if value.startswith("["):
+        host_part, _, rest = value[1:].partition("]")
+        port_part = rest[1:] if rest.startswith(":") else ""
+    elif ":" in value:
+        host_part, port_part = value.rsplit(":", 1)
+    else:
+        host_part, port_part = value, ""
+    port = int(port_part) if port_part.isdigit() else default_port
+    return host_part.removesuffix("."), port
+
+
 def make_app(controller, tailscale_host: str | None = None, tailscale_port: int | None = None):
     allowed_hosts = {"localhost", LOCAL_HOST}
     normalized_tailscale_host = tailscale_host.strip().rstrip(".").lower() if tailscale_host else None
@@ -711,26 +730,43 @@ def make_app(controller, tailscale_host: str | None = None, tailscale_port: int 
         allowed_hosts.add(normalized_tailscale_host)
 
     @web.middleware
-    async def check_host(request, handler):
-        # Allow only loopback and the node's Tailscale MagicDNS hostname.
-        raw_host = request.host.strip().lower()
-        if raw_host.startswith("["):
-            host = raw_host.split("]", 1)[0][1:]
-        else:
-            host = raw_host.rsplit(":", 1)[0]
-        host = host.removesuffix(".")
-        if host not in allowed_hosts:
-            if normalized_tailscale_host:
-                address = (
-                    tailscale_url(normalized_tailscale_host, tailscale_port)
-                    if tailscale_port is not None
-                    else normalized_tailscale_host
-                )
-                raise web.HTTPBadRequest(text=f"Open the dashboard using {address} or localhost.")
-            raise web.HTTPBadRequest(text="Open the dashboard using localhost.")
-        return await handler(request)
+    async def check_request(request, handler):
+        try:
+            # Allow only loopback and the node's Tailscale MagicDNS hostname.
+            host, _ = parse_host_port(request.host)
+            if host not in allowed_hosts:
+                if normalized_tailscale_host:
+                    address = (
+                        tailscale_url(normalized_tailscale_host, tailscale_port)
+                        if tailscale_port is not None
+                        else normalized_tailscale_host
+                    )
+                    raise web.HTTPBadRequest(text=f"Open the dashboard using {address} or localhost.")
+                raise web.HTTPBadRequest(text="Open the dashboard using localhost.")
 
-    app = web.Application(middlewares=[check_host], client_max_size=4096)
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                if request.headers.get("Sec-Fetch-Site", "").strip().lower() == "cross-site":
+                    raise web.HTTPForbidden(text="Cross-origin requests are not allowed.")
+                origin = request.headers.get("Origin")
+                if origin is not None:
+                    parsed = urlsplit(origin.strip())
+                    if parsed.scheme not in ("http", "https"):
+                        raise web.HTTPForbidden(text="Cross-origin requests are not allowed.")
+                    default_port = 443 if parsed.scheme == "https" else 80
+                    req_host, req_port = parse_host_port(request.host, default_port)
+                    origin_host = (parsed.hostname or "").lower().removesuffix(".")
+                    origin_port = parsed.port or default_port
+                    if origin_host != req_host or origin_port != req_port:
+                        raise web.HTTPForbidden(text="Cross-origin requests are not allowed.")
+
+            response = await handler(request)
+        except web.HTTPException as exc:
+            exc.headers.update(SECURITY_HEADERS)
+            raise
+        response.headers.update(SECURITY_HEADERS)
+        return response
+
+    app = web.Application(middlewares=[check_request], client_max_size=4096)
 
     async def worker(_app):
         task = asyncio.create_task(controller.run())
