@@ -1,4 +1,7 @@
+import argparse
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -8,7 +11,17 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 from astral.sun import sunrise, sunset
 
-from server import MAX_DISTRIBUTION_POINTS, Controller, Schedule, make_app
+from server import (
+    MAX_DISTRIBUTION_POINTS,
+    Controller,
+    Schedule,
+    TailscaleServe,
+    make_app,
+    tailscale_binary,
+    tailscale_hostname,
+    tailscale_url,
+    valid_port,
+)
 
 CONFIG = {
     "strip_host": "127.0.0.1",
@@ -55,19 +68,125 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_dashboard_hosts(self):
         with tempfile.TemporaryDirectory() as directory:
             controller = Controller(CONFIG, Path(directory) / "state.json")
-            app = make_app(controller, "prestons-mac-mini.local")
+            app = make_app(controller, "lights-host.tail1234.ts.net", 8443)
             async with TestClient(TestServer(app)) as client:
                 for host, expected in (
-                    ("prestons-mac-mini.local:8080", 200),
-                    ("Prestons-Mac-Mini.LOCAL.:8080", 200),
+                    ("lights-host.tail1234.ts.net:8443", 200),
+                    ("Lights-Host.Tail1234.TS.NET.:8443", 200),
                     ("localhost:8080", 200),
-                    ("192.168.1.10:8080", 200),
-                    ("other-device.local:8080", 400),
+                    ("127.0.0.1:8080", 200),
+                    ("192.168.1.10:8080", 400),
+                    ("lights-host.local:8080", 400),
+                    ("other-node.tail1234.ts.net:8443", 400),
                     ("example.com:8080", 400),
                 ):
                     with self.subTest(host=host):
                         async with client.get("/", headers={"Host": host}) as response:
                             self.assertEqual(response.status, expected)
+                            if expected == 400:
+                                body = await response.text()
+                                self.assertIn("https://lights-host.tail1234.ts.net:8443", body)
+
+            local_only = make_app(controller)
+            async with TestClient(TestServer(local_only)) as client:
+                for host, expected in (
+                    ("localhost:8080", 200),
+                    ("127.0.0.1:8080", 200),
+                    ("lights-host.tail1234.ts.net:8443", 400),
+                ):
+                    with self.subTest(local_only_host=host):
+                        async with client.get("/", headers={"Host": host}) as response:
+                            self.assertEqual(response.status, expected)
+
+    def test_tailscale_helpers(self):
+        self.assertEqual(tailscale_url("node.tail123.ts.net", 443), "https://node.tail123.ts.net")
+        self.assertEqual(tailscale_url("node.tail123.ts.net", 8443), "https://node.tail123.ts.net:8443")
+        self.assertEqual(valid_port("8443"), 8443)
+        for bad_port in ("0", "65536", "abc"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                valid_port(bad_port)
+
+        with patch("server.shutil.which", return_value="/usr/local/bin/tailscale"):
+            self.assertEqual(tailscale_binary(), "/usr/local/bin/tailscale")
+
+        with (
+            patch("server.shutil.which", return_value=None),
+            patch("server.sys.platform", "darwin"),
+            patch("server.MACOS_TAILSCALE_CLI", Path(sys.executable)),
+        ):
+            self.assertEqual(tailscale_binary(), sys.executable)
+
+        with (
+            patch("server.shutil.which", return_value=None),
+            patch("server.sys.platform", "linux"),
+        ):
+            with self.assertRaises(RuntimeError):
+                tailscale_binary()
+
+        ok = subprocess.CompletedProcess(
+            ["tailscale", "status", "--json"],
+            0,
+            stdout=json.dumps({
+                "BackendState": "Running",
+                "Self": {"DNSName": "Lights-Host.Tail1234.ts.net."},
+            }),
+            stderr="",
+        )
+        with patch("server.subprocess.run", return_value=ok):
+            self.assertEqual(
+                tailscale_hostname("tailscale"),
+                "lights-host.tail1234.ts.net",
+            )
+
+        for payload in (
+            {"BackendState": "Stopped", "Self": {"DNSName": "node.ts.net."}},
+            {"BackendState": "Running", "Self": {"DNSName": ""}},
+        ):
+            completed = subprocess.CompletedProcess(
+                ["tailscale", "status", "--json"], 0, stdout=json.dumps(payload), stderr=""
+            )
+            with patch("server.subprocess.run", return_value=completed):
+                with self.assertRaises(RuntimeError):
+                    tailscale_hostname("tailscale")
+
+        failed = subprocess.CompletedProcess(
+            ["tailscale", "status", "--json"], 1, stdout="", stderr="not logged in"
+        )
+        with patch("server.subprocess.run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "not logged in"):
+                tailscale_hostname("tailscale")
+
+    def test_tailscale_serve_lifecycle(self):
+        serve = TailscaleServe("/bin/tailscale", 8080, 8443, "node.tail123.ts.net")
+        self.assertEqual(
+            serve.command(),
+            ["/bin/tailscale", "serve", "--yes", "--https=8443", "http://127.0.0.1:8080"],
+        )
+
+        # Simulate a foreground `tailscale serve` process that exits cleanly on SIGINT.
+        fake_serve_script = (
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, lambda *_: sys.exit(0))\n"
+            "print('Available within your tailnet:', flush=True)\n"
+            "print('https://node.tail123.ts.net:8443', flush=True)\n"
+            "print('Press Ctrl+C to exit.', flush=True)\n"
+            "while True:\n"
+            "    time.sleep(0.1)\n"
+        )
+        with patch.object(TailscaleServe, "command", return_value=[sys.executable, "-c", fake_serve_script]):
+            with TailscaleServe("tailscale", 8080, 8443, "node.tail123.ts.net") as active:
+                self.assertIsNotNone(active.process)
+                self.assertIsNone(active.process.poll())
+                proc = active.process
+            self.assertEqual(proc.poll(), 0)
+            self.assertIsNone(active.process)
+
+        # Simulate an immediate startup error from `tailscale serve`.
+        failing_script = "import sys; print('HTTPS not enabled on tailnet', flush=True); sys.exit(1)"
+        with patch.object(TailscaleServe, "command", return_value=[sys.executable, "-c", failing_script]):
+            with self.assertRaisesRegex(RuntimeError, "HTTPS not enabled on tailnet"):
+                with TailscaleServe("tailscale", 8080, 8443, "node.tail123.ts.net"):
+                    pass
 
     def test_solar_boundaries_and_midnight(self):
         schedule = Schedule(CONFIG)

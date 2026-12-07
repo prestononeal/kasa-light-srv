@@ -1,13 +1,16 @@
 import argparse
 import asyncio
-import ipaddress
+import contextlib
 import json
 import logging
 import os
 import random
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -21,6 +24,10 @@ from kasa.iot import IotPlug, IotStrip
 LIGHT_TIMER_SECONDS = 300
 MAX_DISTRIBUTION_POINTS = 120
 OUTLETS = tuple(str(port) for port in range(1, 7))
+LOCAL_HOST = "127.0.0.1"
+DEFAULT_PORT = 8080
+DEFAULT_TAILSCALE_PORT = 8443
+MACOS_TAILSCALE_CLI = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
 LOG = logging.getLogger(__name__)
 
 
@@ -527,31 +534,200 @@ async def boolean_field(request, field):
     return body[field]
 
 
-def bonjour_hostname():
-    if sys.platform != "darwin":
-        return None
+def valid_port(value: str) -> int:
     try:
-        name = subprocess.check_output(
-            ["/usr/sbin/scutil", "--get", "LocalHostName"],
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Port must be an integer between 1 and 65535.") from exc
+    if not (1 <= port <= 65535):
+        raise argparse.ArgumentTypeError("Port must be between 1 and 65535.")
+    return port
+
+
+def tailscale_binary() -> str:
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    if sys.platform == "darwin" and MACOS_TAILSCALE_CLI.is_file() and os.access(MACOS_TAILSCALE_CLI, os.X_OK):
+        return str(MACOS_TAILSCALE_CLI)
+    raise RuntimeError("Could not find the tailscale CLI. Install Tailscale or pass --no-tailscale.")
+
+
+def tailscale_hostname(binary: str) -> str:
+    try:
+        result = subprocess.run(
+            [binary, "status", "--json"],
+            capture_output=True,
             text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    return f"{name.lower()}.local" if name else None
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"Could not query Tailscale status: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"tailscale status failed: {detail or f'exit status {result.returncode}'}")
+    try:
+        status = json.loads(result.stdout)
+    except ValueError as exc:
+        detail = result.stderr.strip()
+        raise RuntimeError(f"Could not parse tailscale status output: {detail or exc}") from exc
+    backend_state = status.get("BackendState")
+    if backend_state != "Running":
+        raise RuntimeError(
+            f"Tailscale is not running (state: {backend_state or 'unknown'}). "
+            "Start Tailscale or pass --no-tailscale."
+        )
+    dns_name = (status.get("Self") or {}).get("DNSName")
+    host = dns_name.strip().rstrip(".").lower() if isinstance(dns_name, str) else ""
+    if not host:
+        raise RuntimeError(
+            "Tailscale did not report a MagicDNS hostname. Enable MagicDNS or pass --no-tailscale."
+        )
+    return host
 
 
-def make_app(controller, bonjour_host=None):
+def tailscale_url(host: str, port: int) -> str:
+    return f"https://{host}" if port == 443 else f"https://{host}:{port}"
+
+
+class TailscaleServe:
+    def __init__(self, binary: str, local_port: int, tailscale_port: int, host: str):
+        self.binary = binary
+        self.local_port = local_port
+        self.tailscale_port = tailscale_port
+        self.host = host
+        self.url = tailscale_url(host, tailscale_port)
+        self.process: subprocess.Popen[str] | None = None
+        self._reader: threading.Thread | None = None
+        self._stopping = threading.Event()
+
+    def command(self) -> list[str]:
+        return [
+            self.binary,
+            "serve",
+            "--yes",
+            f"--https={self.tailscale_port}",
+            f"http://{LOCAL_HOST}:{self.local_port}",
+        ]
+
+    def start(self) -> None:
+        ready = threading.Event()
+        started = threading.Event()
+        startup_lines: list[str] = []
+        self._stopping.clear()
+        try:
+            self.process = subprocess.Popen(
+                self.command(),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"Could not start tailscale serve: {exc}") from exc
+
+        def drain(process: subprocess.Popen[str]) -> None:
+            assert process.stdout is not None
+            try:
+                for raw_line in process.stdout:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if not ready.is_set():
+                        startup_lines.append(line)
+                        if (
+                            "Available within your tailnet" in line
+                            or "Press Ctrl+C to exit" in line
+                            or line.startswith("https://")
+                        ):
+                            ready.set()
+                    else:
+                        LOG.debug("tailscale serve: %s", line)
+            except ValueError:
+                pass
+            finally:
+                # Reap exit status before waking start() so early failures are never missed.
+                code = process.wait()
+                ready.set()
+                if started.is_set() and not self._stopping.is_set():
+                    LOG.warning("tailscale serve exited unexpectedly (status %s)", code)
+
+        self._reader = threading.Thread(target=drain, args=(self.process,), daemon=True)
+        self._reader.start()
+        try:
+            ready.wait(timeout=3.0)
+            code = self.process.poll()
+            if code is not None:
+                detail = " ".join(startup_lines) or f"exit status {code}"
+                raise RuntimeError(f"tailscale serve exited early: {detail}")
+            started.set()
+        except BaseException:
+            self.stop()
+            raise
+        LOG.info(
+            "Tailscale Serve active at %s -> http://%s:%d",
+            self.url,
+            LOCAL_HOST,
+            self.local_port,
+        )
+
+    def stop(self) -> None:
+        self._stopping.set()
+        process, self.process = self.process, None
+        if process is None:
+            return
+        if process.poll() is None:
+            # Foreground `tailscale serve` tears down its proxy session cleanly on SIGINT.
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        if self._reader is not None:
+            self._reader.join(timeout=1)
+            self._reader = None
+        if process.stdout is not None:
+            process.stdout.close()
+
+    def __enter__(self) -> "TailscaleServe":
+        self.start()
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.stop()
+
+
+def make_app(controller, tailscale_host: str | None = None, tailscale_port: int | None = None):
+    allowed_hosts = {"localhost", LOCAL_HOST}
+    normalized_tailscale_host = tailscale_host.strip().rstrip(".").lower() if tailscale_host else None
+    if normalized_tailscale_host:
+        allowed_hosts.add(normalized_tailscale_host)
+
     @web.middleware
     async def check_host(request, handler):
-        # Allow only the server's Bonjour name alongside localhost and IPv4.
-        host = request.host.rsplit(":", 1)[0].lower()
-        if host != "localhost" and host.removesuffix(".") != bonjour_host:
-            try:
-                ipaddress.IPv4Address(host)
-            except ValueError:
-                address = f"{bonjour_host} or the server's IPv4 address" if bonjour_host else "the server's IPv4 address"
-                raise web.HTTPBadRequest(text=f"Open the dashboard using {address}.")
+        # Allow only loopback and the node's Tailscale MagicDNS hostname.
+        raw_host = request.host.strip().lower()
+        if raw_host.startswith("["):
+            host = raw_host.split("]", 1)[0][1:]
+        else:
+            host = raw_host.rsplit(":", 1)[0]
+        host = host.removesuffix(".")
+        if host not in allowed_hosts:
+            if normalized_tailscale_host:
+                address = (
+                    tailscale_url(normalized_tailscale_host, tailscale_port)
+                    if tailscale_port is not None
+                    else normalized_tailscale_host
+                )
+                raise web.HTTPBadRequest(text=f"Open the dashboard using {address} or localhost.")
+            raise web.HTTPBadRequest(text="Open the dashboard using localhost.")
         return await handler(request)
 
     app = web.Application(middlewares=[check_host], client_max_size=4096)
@@ -581,29 +757,85 @@ def make_app(controller, bonjour_host=None):
     return app
 
 
+def resolve_tailscale(args):
+    if args.no_tailscale:
+        return args.tailscale_host, contextlib.nullcontext()
+    binary = tailscale_binary()
+    host = tailscale_hostname(binary)
+    return host, TailscaleServe(binary, args.port, args.tailscale_port, host)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Serve the HS300 Christmas lights dashboard")
     parser.add_argument("--config", type=Path, default=Path("config.json"))
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument(
+        "--port", type=valid_port, default=DEFAULT_PORT, help="Local loopback port to listen on"
+    )
+    parser.add_argument(
+        "--tailscale-port",
+        type=valid_port,
+        default=DEFAULT_TAILSCALE_PORT,
+        help="Tailscale Serve HTTPS port",
+    )
+    parser.add_argument(
+        "--no-tailscale",
+        action="store_true",
+        help="Listen on 127.0.0.1 only without starting tailscale serve",
+    )
+    parser.add_argument(
+        "--tailscale-host",
+        default=None,
+        help="Tailscale MagicDNS hostname to accept when using --no-tailscale",
+    )
     parser.add_argument("--watch", action="store_true", help="Restart on development file changes")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        datefmt="%Y-%m-%d %H:%M:%S %z")
+
     if args.watch:
         from dev_watch import run
 
+        try:
+            tailscale_host, serve_context = resolve_tailscale(args)
+        except RuntimeError as exc:
+            LOG.error("%s", exc)
+            sys.exit(1)
         source = Path(__file__).resolve()
-        run(
-            [sys.executable, "-u", str(source), "--config", str(args.config), "--port", str(args.port)],
-            [source, source.with_name("index.html"), args.config],
-        )
+        # Keep Tailscale Serve alive across watcher reloads; child only serves loopback.
+        command = [
+            sys.executable, "-u", str(source),
+            "--config", str(args.config),
+            "--port", str(args.port),
+            "--no-tailscale",
+        ]
+        if tailscale_host:
+            command.extend(["--tailscale-host", tailscale_host, "--tailscale-port", str(args.tailscale_port)])
+        try:
+            with serve_context:
+                run(command, [source, source.with_name("index.html"), args.config])
+        except RuntimeError as exc:
+            LOG.error("%s", exc)
+            sys.exit(1)
         return
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                        datefmt="%Y-%m-%d %H:%M:%S %z")
+
     try:
         config = json.loads(args.config.read_text())
         controller = Controller(config, args.config.with_suffix(".overrides.json"))
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.error(f"Could not load {args.config}: {exc}")
-    web.run_app(make_app(controller, bonjour_hostname()), host="0.0.0.0", port=args.port, access_log=None)
+
+    try:
+        tailscale_host, serve_context = resolve_tailscale(args)
+        with serve_context:
+            web.run_app(
+                make_app(controller, tailscale_host, args.tailscale_port if tailscale_host else None),
+                host=LOCAL_HOST,
+                port=args.port,
+                access_log=None,
+            )
+    except RuntimeError as exc:
+        LOG.error("%s", exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
