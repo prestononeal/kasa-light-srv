@@ -1,5 +1,7 @@
 import argparse
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,11 +13,14 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 from astral.sun import sunrise, sunset
 
+import dev_watch
+import server as server_module
 from server import (
     MAX_DISTRIBUTION_POINTS,
     Controller,
     Schedule,
     TailscaleServe,
+    _matching_orphaned_tailscale_pids,
     make_app,
     tailscale_binary,
     tailscale_hostname,
@@ -235,6 +240,111 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "HTTPS not enabled on tailnet"):
                 with TailscaleServe("tailscale", 8080, 8443, "node.tail123.ts.net"):
                     pass
+
+    def test_matching_orphaned_tailscale_pids_filters_safely(self):
+        ps_output = "\n".join([
+            "1548 1 /Applications/Tailscale.app/Contents/MacOS/tailscale serve --yes --https=8443 http://127.0.0.1:8080",
+            "1549 1 /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --https 8443 --yes http://127.0.0.1:8080",
+            "2001 999 /Applications/Tailscale.app/Contents/MacOS/tailscale serve --yes --https=8443 http://127.0.0.1:8080",
+            "2002 1 /Applications/Tailscale.app/Contents/MacOS/tailscale serve --yes --https=443 http://127.0.0.1:8080",
+            "2003 1 /Applications/Tailscale.app/Contents/MacOS/tailscale serve --yes --https=8443 http://127.0.0.1:9999",
+            "2004 1 /Applications/Tailscale.app/Contents/MacOS/tailscale serve --bg --https=8443 http://127.0.0.1:8080",
+            "2005 1 /usr/bin/python3 serve --yes --https=8443 http://127.0.0.1:8080",
+        ])
+        self.assertEqual(
+            _matching_orphaned_tailscale_pids(ps_output, 8443, "http://127.0.0.1:8080", current_pid=9999),
+            [1548, 1549],
+        )
+        self.assertEqual(
+            _matching_orphaned_tailscale_pids(ps_output, 8443, "http://127.0.0.1:8080", current_pid=1548),
+            [1549],
+        )
+
+    def test_tailscale_serve_recovers_from_orphaned_listener(self):
+        conflict_script = (
+            "import sys\n"
+            "print('sending serve config: updating config: listener already exists for port 8443', flush=True)\n"
+            "sys.exit(1)\n"
+        )
+        ok_script = (
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, lambda *_: sys.exit(0))\n"
+            "print('Available within your tailnet:', flush=True)\n"
+            "print('https://node.tail123.ts.net:8443', flush=True)\n"
+            "while True:\n"
+            "    time.sleep(0.1)\n"
+        )
+        commands = iter([
+            [sys.executable, "-c", conflict_script],
+            [sys.executable, "-c", ok_script],
+        ])
+        with (
+            patch.object(TailscaleServe, "command", side_effect=lambda: next(commands)),
+            patch("server.cleanup_orphaned_tailscale_serve", return_value=[1548]) as cleanup_mock,
+        ):
+            with TailscaleServe("tailscale", 8080, 8443, "node.tail123.ts.net") as active:
+                self.assertIsNotNone(active.process)
+                self.assertIsNone(active.process.poll())
+                proc = active.process
+            self.assertEqual(proc.poll(), 0)
+            cleanup_mock.assert_called_once_with(8443, "http://127.0.0.1:8080")
+
+        # Do not retry when no orphaned process owns the listener.
+        with (
+            patch.object(TailscaleServe, "command", return_value=[sys.executable, "-c", conflict_script]),
+            patch("server.cleanup_orphaned_tailscale_serve", return_value=[]) as cleanup_mock,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "listener already exists for port 8443"):
+                with TailscaleServe("tailscale", 8080, 8443, "node.tail123.ts.net"):
+                    pass
+            cleanup_mock.assert_called_once_with(8443, "http://127.0.0.1:8080")
+
+    def test_sighup_stops_tailscale_serve_and_dev_watch_cleanly(self):
+        if not hasattr(signal, "SIGHUP"):
+            self.skipTest("SIGHUP not available on this platform")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            config_path = tmp_path / "config.json"
+            config_path.write_text(json.dumps(CONFIG))
+            sig_file = tmp_path / "tailscale_sig.txt"
+            fake_serve_script = (
+                "import signal, sys, time\n"
+                "def on_int(*_):\n"
+                f"    open({str(sig_file)!r}, 'w').write('CLEAN_SIGINT')\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGINT, on_int)\n"
+                "print('Available within your tailnet:', flush=True)\n"
+                "print('https://node.tail123.ts.net:8443', flush=True)\n"
+                "while True:\n"
+                "    time.sleep(0.1)\n"
+            )
+            serve = TailscaleServe("tailscale", 8080, 8443, "node.tail123.ts.net")
+
+            def fake_run_app(_app, **_kwargs):
+                os.kill(os.getpid(), signal.SIGHUP)
+
+            prev_sighup = signal.getsignal(signal.SIGHUP)
+            with (
+                patch.object(sys, "argv", ["server.py", "--config", str(config_path)]),
+                patch.object(TailscaleServe, "command", return_value=[sys.executable, "-c", fake_serve_script]),
+                patch("server.resolve_tailscale", return_value=("node.tail123.ts.net", serve)),
+                patch("server.web.run_app", side_effect=fake_run_app),
+            ):
+                server_module.main()
+            self.assertEqual(sig_file.read_text(), "CLEAN_SIGINT")
+            self.assertIsNone(serve.process)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), prev_sighup)
+
+            # Verify dev_watch.run also exits cleanly on SIGHUP and terminates its child.
+            child_script = (
+                "import os, signal, time\n"
+                "time.sleep(0.05)\n"
+                "os.kill(os.getppid(), signal.SIGHUP)\n"
+                "time.sleep(10)\n"
+            )
+            dev_watch.run([sys.executable, "-c", child_script], [config_path])
+            self.assertEqual(signal.getsignal(signal.SIGHUP), prev_sighup)
 
     def test_solar_boundaries_and_midnight(self):
         schedule = Schedule(CONFIG)

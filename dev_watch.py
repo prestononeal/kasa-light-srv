@@ -20,25 +20,29 @@ def run(command, paths):
     def stop(_signal, _frame):
         stopping.set()
 
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
+    watched_signals = [sig for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if sig is not None]
+    previous_handlers = {sig: signal.signal(sig, stop) for sig in watched_signals}
     versions = file_versions(paths)
-    while not stopping.is_set():
-        process = subprocess.Popen(command, start_new_session=True)
-        try:
-            while not stopping.wait(0.5):
-                current = file_versions(paths)
-                if current != versions:
-                    versions = current
-                    print("Development files changed. Restarting the server.", flush=True)
-                    break
-                # Reap a crashed server and wait for the next edit to retry.
-                process.poll()
-        finally:
-            if process.poll() is None:
-                process.terminate()
+    try:
+        while not stopping.is_set():
+            process = subprocess.Popen(command, start_new_session=True)
             try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                while not stopping.wait(0.5):
+                    current = file_versions(paths)
+                    if current != versions:
+                        versions = current
+                        print("Development files changed. Restarting the server.", flush=True)
+                        break
+                    # Reap a crashed server and wait for the next edit to retry.
+                    process.poll()
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+    finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)

@@ -6,11 +6,13 @@ import logging
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -597,12 +599,116 @@ def tailscale_url(host: str, port: int) -> str:
     return f"https://{host}" if port == 443 else f"https://{host}:{port}"
 
 
+def _matching_orphaned_tailscale_pids(
+    ps_output: str,
+    tailscale_port: int,
+    target_url: str,
+    *,
+    current_pid: int | None = None,
+) -> list[int]:
+    """Return PIDs of orphaned (PPID=1) foreground `tailscale serve` processes for this port and target."""
+    port_str = str(tailscale_port)
+    https_flag = f"--https={port_str}"
+    own_pid = os.getpid() if current_pid is None else current_pid
+    pids: list[int] = []
+    for line in ps_output.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        if ppid != 1 or pid == own_pid:
+            continue
+        try:
+            tokens = shlex.split(parts[2])
+        except ValueError:
+            tokens = parts[2].split()
+        if len(tokens) < 2 or Path(tokens[0]).name.lower() != "tailscale" or tokens[1] != "serve":
+            continue
+        args = tokens[2:]
+        if "--bg" in args or target_url not in args:
+            continue
+        has_port = https_flag in args or any(
+            args[i] == "--https" and args[i + 1] == port_str for i in range(len(args) - 1)
+        )
+        if has_port:
+            pids.append(pid)
+    return pids
+
+
+def cleanup_orphaned_tailscale_serve(
+    tailscale_port: int,
+    target_url: str,
+    *,
+    wait_timeout: float = 3.0,
+) -> list[int]:
+    """Stop orphaned foreground `tailscale serve` processes holding this port and target."""
+    if not hasattr(os, "getuid"):
+        return []
+    try:
+        result = subprocess.run(
+            ["ps", "-u", str(os.getuid()), "-o", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    pids = _matching_orphaned_tailscale_pids(result.stdout, tailscale_port, target_url)
+    stopped: list[int] = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGINT)
+        except ProcessLookupError:
+            stopped.append(pid)
+            continue
+        except PermissionError:
+            continue
+        deadline = time.monotonic() + wait_timeout
+        exited = False
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                exited = True
+                break
+            except PermissionError:
+                break
+            time.sleep(0.05)
+        if not exited:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGTERM)
+            term_deadline = time.monotonic() + 1.0
+            while time.monotonic() < term_deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    exited = True
+                    break
+                except PermissionError:
+                    break
+                time.sleep(0.05)
+        if exited:
+            stopped.append(pid)
+    if stopped:
+        # Give tailscaled a brief moment to release the foreground listener.
+        time.sleep(0.2)
+    return stopped
+
+
 class TailscaleServe:
     def __init__(self, binary: str, local_port: int, tailscale_port: int, host: str):
         self.binary = binary
         self.local_port = local_port
         self.tailscale_port = tailscale_port
         self.host = host
+        self.target_url = f"http://{LOCAL_HOST}:{local_port}"
         self.url = tailscale_url(host, tailscale_port)
         self.process: subprocess.Popen[str] | None = None
         self._reader: threading.Thread | None = None
@@ -614,10 +720,10 @@ class TailscaleServe:
             "serve",
             "--yes",
             f"--https={self.tailscale_port}",
-            f"http://{LOCAL_HOST}:{self.local_port}",
+            self.target_url,
         ]
 
-    def start(self) -> None:
+    def _start_once(self) -> None:
         ready = threading.Event()
         started = threading.Event()
         startup_lines: list[str] = []
@@ -673,11 +779,26 @@ class TailscaleServe:
             self.stop()
             raise
         LOG.info(
-            "Tailscale Serve active at %s -> http://%s:%d",
+            "Tailscale Serve active at %s -> %s",
             self.url,
-            LOCAL_HOST,
-            self.local_port,
+            self.target_url,
         )
+
+    def start(self) -> None:
+        try:
+            self._start_once()
+        except RuntimeError as exc:
+            if "listener already exists" not in str(exc).lower():
+                raise
+            stopped = cleanup_orphaned_tailscale_serve(self.tailscale_port, self.target_url)
+            if not stopped:
+                raise
+            LOG.warning(
+                "Stopped orphaned tailscale serve process (%s) on port %d; retrying",
+                ", ".join(str(pid) for pid in stopped),
+                self.tailscale_port,
+            )
+            self._start_once()
 
     def stop(self) -> None:
         self._stopping.set()
@@ -828,50 +949,67 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S %z")
 
-    if args.watch:
-        from dev_watch import run
+    # Translate SIGHUP (terminal/SSH disconnect) into KeyboardInterrupt so
+    # aiohttp and the TailscaleServe context manager always tear down cleanly.
+    prev_sighup = None
+    if hasattr(signal, "SIGHUP"):
+        def _handle_sighup(_signum, _frame):
+            raise KeyboardInterrupt
+
+        prev_sighup = signal.signal(signal.SIGHUP, _handle_sighup)
+
+    try:
+        if args.watch:
+            from dev_watch import run
+
+            try:
+                tailscale_host, serve_context = resolve_tailscale(args)
+            except RuntimeError as exc:
+                LOG.error("%s", exc)
+                sys.exit(1)
+            source = Path(__file__).resolve()
+            # Keep Tailscale Serve alive across watcher reloads; child only serves loopback.
+            command = [
+                sys.executable, "-u", str(source),
+                "--config", str(args.config),
+                "--port", str(args.port),
+                "--no-tailscale",
+            ]
+            if tailscale_host:
+                command.extend(["--tailscale-host", tailscale_host, "--tailscale-port", str(args.tailscale_port)])
+            try:
+                with serve_context:
+                    run(command, [source, source.with_name("index.html"), args.config])
+            except KeyboardInterrupt:
+                pass
+            except RuntimeError as exc:
+                LOG.error("%s", exc)
+                sys.exit(1)
+            return
+
+        try:
+            config = json.loads(args.config.read_text())
+            controller = Controller(config, args.config.with_suffix(".overrides.json"))
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            parser.error(f"Could not load {args.config}: {exc}")
 
         try:
             tailscale_host, serve_context = resolve_tailscale(args)
-        except RuntimeError as exc:
-            LOG.error("%s", exc)
-            sys.exit(1)
-        source = Path(__file__).resolve()
-        # Keep Tailscale Serve alive across watcher reloads; child only serves loopback.
-        command = [
-            sys.executable, "-u", str(source),
-            "--config", str(args.config),
-            "--port", str(args.port),
-            "--no-tailscale",
-        ]
-        if tailscale_host:
-            command.extend(["--tailscale-host", tailscale_host, "--tailscale-port", str(args.tailscale_port)])
-        try:
             with serve_context:
-                run(command, [source, source.with_name("index.html"), args.config])
+                web.run_app(
+                    make_app(controller, tailscale_host, args.tailscale_port if tailscale_host else None),
+                    host=LOCAL_HOST,
+                    port=args.port,
+                    access_log=None,
+                )
+        except KeyboardInterrupt:
+            pass
         except RuntimeError as exc:
             LOG.error("%s", exc)
             sys.exit(1)
-        return
-
-    try:
-        config = json.loads(args.config.read_text())
-        controller = Controller(config, args.config.with_suffix(".overrides.json"))
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        parser.error(f"Could not load {args.config}: {exc}")
-
-    try:
-        tailscale_host, serve_context = resolve_tailscale(args)
-        with serve_context:
-            web.run_app(
-                make_app(controller, tailscale_host, args.tailscale_port if tailscale_host else None),
-                host=LOCAL_HOST,
-                port=args.port,
-                access_log=None,
-            )
-    except RuntimeError as exc:
-        LOG.error("%s", exc)
-        sys.exit(1)
+    finally:
+        if prev_sighup is not None:
+            signal.signal(signal.SIGHUP, prev_sighup)
 
 
 if __name__ == "__main__":
